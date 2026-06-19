@@ -1,0 +1,192 @@
+import express from 'express';
+import {
+  Client,
+  GatewayIntentBits,
+  Events,
+  Message,
+  GuildMember,
+  TextChannel,
+  PermissionFlagsBits,
+  ChatInputCommandInteraction,
+} from "discord.js";
+import { logger } from "../lib/logger.js";
+import { isPromo } from "./patterns.js";
+import { recordOffense } from "./offenseTracker.js";
+import { recordPromoEvent } from "./historyStore.js";
+import { registerCommands, handleInteraction } from "./commands.js";
+import { isMemberExempt } from "./whitelist.js";
+
+// ✅ Keep-Alive Server
+const app = express();
+app.get('/', (req: any, res: any) => {
+  res.send('Bot is alive!');
+});
+app.listen(3000, () => {
+  console.log('Keep-alive server running!');
+});
+
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds} second${seconds !== 1 ? "s" : ""}`;
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60);
+    return `${m} minute${m !== 1 ? "s" : ""}`;
+  }
+  if (seconds < 86400) {
+    const h = Math.floor(seconds / 3600);
+    return `${h} hour${h !== 1 ? "s" : ""}`;
+  }
+  const d = Math.floor(seconds / 86400);
+  return `${d} day${d !== 1 ? "s" : ""}`;
+}
+
+async function handleMessage(message: Message): Promise<void> {
+  if (message.author.bot) return;
+  if (!message.guild) return;
+  if (!isPromo(message.content)) return;
+
+  const member = message.member as GuildMember | null;
+  if (!member) return;
+
+  if (member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+    logger.info(
+      { userId: message.author.id, guild: message.guild.id },
+      "Promo detected from moderator — skipping timeout",
+    );
+    return;
+  }
+
+  const memberRoleIds = [...member.roles.cache.keys()];
+  if (isMemberExempt(message.author.id, memberRoleIds)) {
+    logger.info(
+      { userId: message.author.id, guild: message.guild.id },
+      "Promo detected from whitelisted member — skipping",
+    );
+    return;
+  }
+
+  const botMember = message.guild.members.me;
+  if (!botMember?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+    logger.warn(
+      { guild: message.guild.id },
+      "Bot lacks ModerateMembers permission — cannot time out user",
+    );
+    return;
+  }
+
+  const originalContent = message.content;
+  const channelName =
+    message.channel instanceof TextChannel
+      ? message.channel.name
+      : message.channelId;
+
+  try {
+    await message.delete();
+    logger.info(
+      { messageId: message.id, userId: message.author.id },
+      "Deleted promotional message",
+    );
+  } catch (err) {
+    logger.warn({ err }, "Failed to delete message");
+  }
+
+  const { count, timeoutSeconds } = recordOffense(message.author.id);
+  const durationMs = timeoutSeconds * 1000;
+  const durationText = formatDuration(timeoutSeconds);
+
+  recordPromoEvent({
+    userId: message.author.id,
+    username: message.author.tag,
+    channelId: message.channelId,
+    channelName,
+    guildId: message.guild.id,
+    content: originalContent,
+    detectedAt: new Date(),
+    offenseCount: count,
+    timeoutSeconds,
+  });
+
+  try {
+    await member.timeout(
+      durationMs,
+      `Anti-promo: promotional content detected (offense #${count})`,
+    );
+    logger.info(
+      {
+        userId: message.author.id,
+        username: message.author.tag,
+        offenseCount: count,
+        timeoutSeconds,
+        guild: message.guild.id,
+      },
+      "User timed out for promotional content",
+    );
+  } catch (err) {
+    logger.error({ err, userId: message.author.id }, "Failed to time out user");
+    return;
+  }
+
+  const channel = message.channel as TextChannel;
+  try {
+    const warn = await channel.send(
+      `⚠️ <@${message.author.id}>, promotional messages are not allowed here! You have been timed out for **${durationText}**.`,
+    );
+
+    setTimeout(() => {
+      warn.delete().catch(() => {});
+    }, 10_000);
+  } catch (err) {
+    logger.warn({ err }, "Failed to send timeout notification");
+  }
+}
+
+export function startBot(): Client {
+  const token = process.env["DISCORD_BOT_TOKEN"];
+  if (!token) {
+    throw new Error("DISCORD_BOT_TOKEN environment variable is required");
+  }
+
+  const client = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+      GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildModeration,
+    ],
+  });
+
+  client.once(Events.ClientReady, (c) => {
+    logger.info({ tag: c.user.tag }, "Discord bot ready");
+    if (c.application) {
+      registerCommands(token, c.application.id).catch((err) => {
+        logger.error({ err }, "Command registration failed");
+      });
+    }
+  });
+
+  client.on(Events.MessageCreate, (message) => {
+    handleMessage(message).catch((err) => {
+      logger.error({ err }, "Unhandled error in message handler");
+    });
+  });
+
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    handleInteraction(interaction as ChatInputCommandInteraction).catch(
+      (err) => {
+        logger.error({ err }, "Unhandled error in interaction handler");
+      },
+    );
+  });
+
+  client.on(Events.Error, (err) => {
+    logger.error({ err }, "Discord client error");
+  });
+
+  client.login(token).catch((err) => {
+    logger.error({ err }, "Failed to log in to Discord");
+    process.exit(1);
+  });
+
+  return client;
+}
